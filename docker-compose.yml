@@ -1,0 +1,24 @@
+services:
+  chaos-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    ports:
+      - "8080:8080"
+    environment:
+      - UPSTREAM_LLM_URL=${UPSTREAM_LLM_URL:-https://api.openai.com/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - DATABASE_URL=sqlite+aiosqlite:///./chaosmonkey.db
+    volumes:
+      - ./data:/app/data
+
+  dashboard:
+    build:
+      context: ./packages/dashboard
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_PROXY_URL=http://localhost:8080
+    depends_on:
+      - chaos-proxy
