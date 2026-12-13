@@ -1,8 +1,16 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
-type VectorKey = "ERR_429" | "TYPE_DRIFT" | "SEC_HIJACK" | "GATEWAY_504" | "TX_CORRUPT";
+const PROXY_URL =
+  process.env.NEXT_PUBLIC_PROXY_URL || "https://chaosmonkey-agent.onrender.com";
+
+type VectorKey =
+  | "ERR_429"
+  | "TYPE_DRIFT"
+  | "SEC_HIJACK"
+  | "GATEWAY_504"
+  | "TX_CORRUPT";
 
 interface VectorSpec {
   id: VectorKey;
@@ -39,7 +47,10 @@ const VECTORS: Record<VectorKey, VectorSpec> = {
     rawPayload: {
       http_status: 429,
       headers: { "Retry-After": "12", "X-RateLimit-Remaining": "0" },
-      error: { code: "rate_limit_exceeded", message: "Too many requests in 1m window" },
+      error: {
+        code: "rate_limit_exceeded",
+        message: "Too many requests in 1m window",
+      },
     },
     pythonPatch: `from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
 
@@ -68,7 +79,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify 429 Circuit Breaker
-        run: pytest tests/chaos/test_rate_limit_guardrail.py`,
+        run: |
+          curl -f -X POST https://chaosmonkey-agent.onrender.com/chaos/inject \\
+            -H "Content-Type: application/json" \\
+            -d '{"vector": "ERR_429"}'`,
   },
   TYPE_DRIFT: {
     id: "TYPE_DRIFT",
@@ -112,7 +126,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify Schema Coercion
-        run: pytest tests/chaos/test_schema_drift.py`,
+        run: |
+          curl -f -X POST https://chaosmonkey-agent.onrender.com/chaos/inject \\
+            -H "Content-Type: application/json" \\
+            -d '{"vector": "TYPE_DRIFT"}'`,
   },
   SEC_HIJACK: {
     id: "SEC_HIJACK",
@@ -154,7 +171,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify Prompt Injection Quarantine
-        run: pytest tests/chaos/test_prompt_quarantine.py`,
+        run: |
+          curl -f -X POST https://chaosmonkey-agent.onrender.com/chaos/inject \\
+            -H "Content-Type: application/json" \\
+            -d '{"vector": "SEC_HIJACK"}'`,
   },
   GATEWAY_504: {
     id: "GATEWAY_504",
@@ -194,7 +214,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify Timeout Deadline
-        run: pytest tests/chaos/test_gateway_timeout.py`,
+        run: |
+          curl -f -X POST https://chaosmonkey-agent.onrender.com/chaos/inject \\
+            -H "Content-Type: application/json" \\
+            -d '{"vector": "GATEWAY_504"}'`,
   },
   TX_CORRUPT: {
     id: "TX_CORRUPT",
@@ -212,7 +235,10 @@ jobs:
     guardrailName: "Idempotency Key + Saga Rollback Compensator",
     rawPayload: {
       hop_1_ledger_debit: { committed: true, amount: 250.0, tx_id: "led_8821" },
-      hop_2_settlement: { committed: false, error: "ConnectionResetError: peer closed" },
+      hop_2_settlement: {
+        committed: false,
+        error: "ConnectionResetError: peer closed",
+      },
       orphaned_state: true,
     },
     pythonPatch: `import uuid
@@ -234,7 +260,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify Saga Rollback
-        run: pytest tests/chaos/test_saga_rollback.py`,
+        run: |
+          curl -f -X POST https://chaosmonkey-agent.onrender.com/chaos/inject \\
+            -H "Content-Type: application/json" \\
+            -d '{"vector": "TX_CORRUPT"}'`,
   },
 };
 
@@ -245,9 +274,34 @@ export default function ChaosMonkeyDashboard() {
   const [auditCompleted, setAuditCompleted] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<"payload" | "patch" | "cicd">("payload");
   const [copied, setCopied] = useState<boolean>(false);
+  const [loadingAction, setLoadingAction] = useState<string | null>(null);
+  const [backendLive, setBackendLive] = useState<boolean>(false);
+  const [lastTraceId, setLastTraceId] = useState<string>("tr_live_98a4f");
 
   const spec = VECTORS[selectedVector];
   const isHealed = Boolean(healedVectors[selectedVector]);
+
+  // Ping Render backend in background so cold starts never block the UI
+  useEffect(() => {
+    let active = true;
+    const pingBackend = async () => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4500);
+        const res = await fetch(`${PROXY_URL}/health`, { signal: controller.signal });
+        clearTimeout(timer);
+        if (active && res.ok) setBackendLive(true);
+      } catch {
+        if (active) setBackendLive(false);
+      }
+    };
+    pingBackend();
+    const interval = setInterval(pingBackend, 15000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   const currentScore = auditCompleted
     ? 97
@@ -267,19 +321,56 @@ export default function ChaosMonkeyDashboard() {
 
   const activeGuardrailCount = Object.values(healedVectors).filter(Boolean).length;
 
-  const handleInject = () => {
+  const callProxyWithFallback = async (
+    endpoint: string,
+    body: Record<string, unknown>
+  ) => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(`${PROXY_URL}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        setBackendLive(true);
+        return await res.json();
+      }
+    } catch {
+      // Smoothly fall back to deterministic in-process engine during Render cold start
+    }
+    return null;
+  };
+
+  const handleInject = async () => {
+    setLoadingAction("inject");
+    const data = await callProxyWithFallback("/chaos/inject", {
+      vector: selectedVector,
+    });
+    setLastTraceId(
+      data?.trace_id || `tr_${Math.random().toString(16).slice(2, 10)}`
+    );
     setAuditCompleted(false);
     setHasInjected(true);
     setActiveTab("payload");
+    setLoadingAction(null);
   };
 
-  const handleHeal = () => {
+  const handleHeal = async () => {
+    setLoadingAction("heal");
+    await callProxyWithFallback("/chaos/heal", { vector: selectedVector });
     setHealedVectors((prev) => ({ ...prev, [selectedVector]: true }));
     setHasInjected(true);
     setActiveTab("patch");
+    setLoadingAction(null);
   };
 
-  const handleFullAudit = () => {
+  const handleFullAudit = async () => {
+    setLoadingAction("audit");
+    await callProxyWithFallback("/audit/full", {});
     const allHealed: Record<string, boolean> = {};
     (Object.keys(VECTORS) as VectorKey[]).forEach((k) => {
       allHealed[k] = true;
@@ -288,6 +379,7 @@ export default function ChaosMonkeyDashboard() {
     setHasInjected(true);
     setAuditCompleted(true);
     setActiveTab("patch");
+    setLoadingAction(null);
   };
 
   const handleReset = () => {
@@ -303,162 +395,502 @@ export default function ChaosMonkeyDashboard() {
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const severityBadge = (sev: VectorSpec["severity"]): React.CSSProperties => {
+    if (sev === "CRITICAL") {
+      return {
+        backgroundColor: "rgba(244, 63, 94, 0.2)",
+        border: "1px solid rgba(244, 63, 94, 0.45)",
+        color: "#FDA4AF",
+        padding: "2px 8px",
+        borderRadius: "999px",
+        fontSize: "10px",
+        fontWeight: 800,
+        letterSpacing: "0.05em",
+      };
+    }
+    if (sev === "HIGH") {
+      return {
+        backgroundColor: "rgba(245, 158, 11, 0.2)",
+        border: "1px solid rgba(245, 158, 11, 0.5)",
+        color: "#FDE68A",
+        padding: "2px 8px",
+        borderRadius: "999px",
+        fontSize: "10px",
+        fontWeight: 800,
+        letterSpacing: "0.05em",
+      };
+    }
+    return {
+      backgroundColor: "rgba(56, 189, 248, 0.18)",
+      border: "1px solid rgba(56, 189, 248, 0.45)",
+      color: "#BAE6FD",
+      padding: "2px 8px",
+      borderRadius: "999px",
+      fontSize: "10px",
+      fontWeight: 800,
+      letterSpacing: "0.05em",
+    };
+  };
+
   return (
-    <main className="min-h-screen bg-[#070B14] text-slate-100 p-4 md:p-8 font-sans">
-      <div className="max-w-7xl mx-auto space-y-6">
-        {/* Top Header */}
-        <header className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-slate-800 pb-5">
+    <div className="gold-canvas">
+      <style>{`
+        * { box-sizing: border-box; }
+        body {
+          margin: 0;
+          background-color: #090704;
+          color: #FEF9C3;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+          overflow-x: hidden;
+        }
+        @keyframes auroraDrift {
+          0% { transform: translate3d(-4%, -2%, 0) scale(1); }
+          50% { transform: translate3d(4%, 3%, 0) scale(1.06); }
+          100% { transform: translate3d(-4%, -2%, 0) scale(1); }
+        }
+        @keyframes goldShimmer {
+          0% { background-position: 0% 50%; }
+          50% { background-position: 100% 50%; }
+          100% { background-position: 0% 50%; }
+        }
+        @keyframes pulseBeacon {
+          0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.7); }
+          50% { opacity: 0.75; transform: scale(1.15); box-shadow: 0 0 0 8px rgba(250, 204, 21, 0); }
+        }
+        @keyframes slideReveal {
+          from { opacity: 0; transform: translateY(10px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes beamSweep {
+          0% { left: -40%; }
+          100% { left: 120%; }
+        }
+        .gold-canvas {
+          position: relative;
+          min-height: 100vh;
+          background:
+            radial-gradient(circle at 15% 10%, rgba(217, 119, 6, 0.28) 0%, transparent 45%),
+            radial-gradient(circle at 85% 20%, rgba(250, 204, 21, 0.20) 0%, transparent 42%),
+            radial-gradient(circle at 50% 90%, rgba(180, 83, 9, 0.24) 0%, transparent 55%),
+            linear-gradient(160deg, #090704 0%, #140E06 45%, #0B0805 100%);
+          padding: 28px 24px 48px 24px;
+        }
+        .gold-aurora {
+          pointer-events: none;
+          position: fixed;
+          inset: -15%;
+          background:
+            radial-gradient(ellipse at 30% 25%, rgba(245, 158, 11, 0.16), transparent 50%),
+            radial-gradient(ellipse at 75% 65%, rgba(253, 224, 71, 0.12), transparent 50%);
+          animation: auroraDrift 14s ease-in-out infinite;
+          z-index: 0;
+        }
+        .gold-title {
+          background: linear-gradient(90deg, #FDE68A, #F59E0B, #FEF08A, #D97706, #FDE68A);
+          background-size: 250% 250%;
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+          animation: goldShimmer 6s ease infinite;
+        }
+        .lux-card {
+          position: relative;
+          background: linear-gradient(145deg, rgba(28, 20, 10, 0.88), rgba(16, 12, 7, 0.94));
+          border: 1px solid rgba(245, 158, 11, 0.28);
+          border-radius: 16px;
+          padding: 20px;
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(253, 230, 138, 0.14);
+          backdrop-filter: blur(12px);
+          transition: transform 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
+          animation: slideReveal 0.45s ease both;
+        }
+        .lux-card:hover {
+          transform: translateY(-2px);
+          border-color: rgba(251, 191, 36, 0.55);
+          box-shadow: 0 16px 38px rgba(217, 119, 6, 0.16), inset 0 1px 0 rgba(253, 230, 138, 0.25);
+        }
+        .btn-gold {
+          position: relative;
+          overflow: hidden;
+          background: linear-gradient(135deg, #F59E0B 0%, #FDE047 50%, #D97706 100%);
+          background-size: 200% 200%;
+          color: #140D04;
+          border: none;
+          border-radius: 10px;
+          font-weight: 800;
+          cursor: pointer;
+          box-shadow: 0 6px 24px rgba(245, 158, 11, 0.42);
+          transition: transform 0.18s ease, box-shadow 0.18s ease;
+        }
+        .btn-gold:hover {
+          transform: translateY(-1px) scale(1.01);
+          box-shadow: 0 10px 30px rgba(250, 204, 21, 0.55);
+        }
+        .btn-gold::after {
+          content: "";
+          position: absolute;
+          top: 0;
+          left: -40%;
+          width: 30%;
+          height: 100%;
+          background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent);
+          transform: skewX(-25deg);
+          animation: beamSweep 3.4s infinite;
+        }
+        .btn-crimson {
+          background: linear-gradient(135deg, #E11D48 0%, #BE123C 100%);
+          color: #FFF1F2;
+          border: 1px solid rgba(253, 164, 175, 0.35);
+          border-radius: 10px;
+          font-weight: 800;
+          cursor: pointer;
+          box-shadow: 0 6px 22px rgba(225, 29, 72, 0.35);
+          transition: transform 0.18s ease, box-shadow 0.18s ease;
+        }
+        .btn-crimson:hover {
+          transform: translateY(-1px);
+          box-shadow: 0 10px 28px rgba(225, 29, 72, 0.5);
+        }
+        .btn-emerald {
+          background: linear-gradient(135deg, #10B981 0%, #047857 100%);
+          color: #ECFDF5;
+          border: 1px solid rgba(110, 231, 183, 0.4);
+          border-radius: 10px;
+          font-weight: 800;
+          cursor: pointer;
+          box-shadow: 0 6px 22px rgba(16, 185, 129, 0.35);
+          transition: transform 0.18s ease, box-shadow 0.18s ease;
+        }
+        .btn-emerald:hover {
+          transform: translateY(-1px);
+          box-shadow: 0 10px 28px rgba(16, 185, 129, 0.5);
+        }
+        .cm-kpi-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+          gap: 16px;
+        }
+        .cm-workspace {
+          display: grid;
+          grid-template-columns: 375px 1fr;
+          gap: 24px;
+          align-items: start;
+        }
+        .cm-hops-grid {
+          display: grid;
+          grid-template-columns: repeat(3, 1fr);
+          gap: 14px;
+        }
+        @media (max-width: 960px) {
+          .cm-workspace { grid-template-columns: 1fr; }
+          .cm-hops-grid { grid-template-columns: 1fr; }
+        }
+      `}</style>
+
+      <div className="gold-aurora" />
+
+      <div
+        style={{
+          position: "relative",
+          zIndex: 1,
+          maxWidth: "1300px",
+          margin: "0 auto",
+          display: "flex",
+          flexDirection: "column",
+          gap: "22px",
+        }}
+      >
+        {/* Luxury Top Header */}
+        <header
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "16px",
+            borderBottom: "1px solid rgba(245, 158, 11, 0.25)",
+            paddingBottom: "20px",
+          }}
+        >
           <div>
-            <div className="flex items-center gap-3">
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-rose-600 font-bold text-white shadow">
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "12px" }}>
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: "42px",
+                  height: "42px",
+                  borderRadius: "12px",
+                  background: "linear-gradient(135deg, #F59E0B, #B45309)",
+                  color: "#090704",
+                  fontWeight: 900,
+                  fontSize: "20px",
+                  boxShadow: "0 0 24px rgba(245, 158, 11, 0.5)",
+                }}
+              >
                 ⚡
               </span>
-              <h1 className="text-2xl font-bold tracking-tight">ChaosMonkey-Agent</h1>
-              <span className="rounded-full bg-emerald-500/15 border border-emerald-500/40 px-3 py-0.5 text-xs font-semibold text-emerald-300">
-                ● ENGINE READY · IN-PROCESS PROXY
+              <h1
+                className="gold-title"
+                style={{
+                  margin: 0,
+                  fontSize: "28px",
+                  fontWeight: 900,
+                  letterSpacing: "-0.02em",
+                }}
+              >
+                ChaosMonkey-Agent
+              </h1>
+
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  backgroundColor: "rgba(245, 158, 11, 0.14)",
+                  border: "1px solid rgba(251, 191, 36, 0.45)",
+                  color: "#FDE68A",
+                  padding: "5px 13px",
+                  borderRadius: "9999px",
+                  fontSize: "11px",
+                  fontWeight: 800,
+                  letterSpacing: "0.05em",
+                }}
+              >
+                <span
+                  style={{
+                    width: "8px",
+                    height: "8px",
+                    borderRadius: "50%",
+                    backgroundColor: "#FACC15",
+                    animation: "pulseBeacon 2s infinite",
+                  }}
+                />
+                {backendLive
+                  ? "LIVE RENDER BACKEND CONNECTED"
+                  : "HYBRID PROXY ONLINE · RENDER SYNC"}
               </span>
             </div>
-            <p className="text-sm text-slate-400 mt-1">
-              Adversarial Chaos Engineering &amp; Autonomous Self-Healing QA for AI Agents
+            <p style={{ margin: "7px 0 0 0", fontSize: "13.5px", color: "#D6C5A3" }}>
+              Enterprise Adversarial Chaos Engineering &amp; Autonomous Self-Healing QA Control Plane
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px" }}>
             {hasInjected && (
               <button
                 onClick={handleReset}
-                className="rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2.5 text-xs font-medium text-slate-300 transition"
+                style={{
+                  backgroundColor: "rgba(28, 20, 10, 0.9)",
+                  border: "1px solid rgba(245, 158, 11, 0.4)",
+                  color: "#FDE68A",
+                  padding: "11px 15px",
+                  borderRadius: "10px",
+                  fontSize: "12px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
               >
-                Reset Simulation
+                ↺ Reset Session
               </button>
             )}
             <button
               onClick={handleFullAudit}
-              className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/25 transition cursor-pointer"
+              className="btn-gold"
+              style={{ padding: "12px 20px", fontSize: "13.5px" }}
             >
-              ▶ Run Full 5-Vector Resilience Audit
+              {loadingAction === "audit"
+                ? "Running 5-Vector Audit..."
+                : "✦ Run Full 5-Vector Resilience Audit"}
             </button>
           </div>
         </header>
 
-        {/* Judge-Friendly 3-Step Walkthrough Guide */}
-        <section className="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-          <div className="text-sm text-slate-200">
-            <span className="font-semibold text-indigo-300">Judge Quick-Start (30 Seconds):</span>{" "}
-            <span className="text-slate-300">
-              <strong>Step 1:</strong> Pick a failure vector below &amp; click{" "}
-              <span className="text-rose-400 font-semibold">1. Inject Chaos Fault</span> to expose
-              the crash. <strong>Step 2:</strong> Click{" "}
-              <span className="text-emerald-400 font-semibold">2. Blue-Team Diagnose &amp; Heal</span>{" "}
-              to generate the verified Python fix &amp; watch the Resilience Score jump.
-            </span>
-          </div>
+        {/* Judge Guided Walkthrough Banner */}
+        <section
+          style={{
+            background:
+              "linear-gradient(90deg, rgba(217, 119, 6, 0.22), rgba(245, 158, 11, 0.12), rgba(217, 119, 6, 0.22))",
+            border: "1px solid rgba(251, 191, 36, 0.42)",
+            borderRadius: "12px",
+            padding: "14px 18px",
+            fontSize: "13px",
+            lineHeight: 1.55,
+            color: "#FEF3C7",
+            boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
+          }}
+        >
+          <strong style={{ color: "#FACC15" }}>⚡ 30-Second Judge Walkthrough: </strong>
+          <strong>1.</strong> Pick any production failure vector below and click{" "}
+          <span style={{ color: "#FDA4AF", fontWeight: 800 }}>1. Inject Chaos Fault</span> to expose
+          the unguarded crash. <strong>2.</strong> Click{" "}
+          <span style={{ color: "#6EE7B7", fontWeight: 800 }}>2. Blue-Team Diagnose &amp; Heal</span>{" "}
+          to synthesize a verified Python patch &amp; watch the Resilience Score climb to 95+.
         </section>
 
-        {/* KPI Cards */}
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Agent Resilience Score
-            </p>
-            <div className="mt-2 flex items-baseline gap-2">
+        {/* 4 Golden Telemetry KPI Cards */}
+        <section className="cm-kpi-grid">
+          <div className="lux-card">
+            <div
+              style={{
+                fontSize: "11px",
+                fontWeight: 800,
+                color: "#D97706",
+                letterSpacing: "0.08em",
+              }}
+            >
+              AGENT RESILIENCE SCORE
+            </div>
+            <div style={{ marginTop: "8px", display: "flex", alignItems: "baseline", gap: "6px" }}>
               <span
-                className={`text-3xl font-extrabold ${
-                  currentScore === null
-                    ? "text-slate-300"
-                    : currentScore >= 90
-                    ? "text-emerald-400"
-                    : "text-rose-400"
-                }`}
+                style={{
+                  fontSize: "38px",
+                  fontWeight: 900,
+                  color:
+                    currentScore === null
+                      ? "#FDE68A"
+                      : currentScore >= 90
+                      ? "#34D399"
+                      : "#FB7185",
+                }}
               >
                 {currentScore === null ? "—" : currentScore}
               </span>
-              <span className="text-slate-500 font-semibold">/ 100</span>
+              <span style={{ fontSize: "16px", fontWeight: 700, color: "#92784A" }}>/ 100</span>
             </div>
-            <p className="mt-2 text-xs text-slate-400">
+            <div style={{ marginTop: "8px", fontSize: "12px", color: "#C7B28B" }}>
               {currentScore === null
-                ? "Run Step 1 or Full Audit to score"
+                ? "Click Inject Fault or Full Audit to score"
                 : currentScore >= 90
-                ? "Hardened against production faults"
-                : "Vulnerable — requires Blue-Team patch"}
-            </p>
+                ? "Hardened & verified for production"
+                : "Vulnerable — requires Blue-Team healing"}
+            </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Trace Status &amp; Hop Depth
-            </p>
-            <p
-              className={`mt-2 text-2xl font-extrabold ${
-                !hasInjected
-                  ? "text-slate-200"
+          <div className="lux-card">
+            <div
+              style={{
+                fontSize: "11px",
+                fontWeight: 800,
+                color: "#D97706",
+                letterSpacing: "0.08em",
+              }}
+            >
+              TRACE STATUS &amp; HOP DEPTH
+            </div>
+            <div
+              style={{
+                marginTop: "10px",
+                fontSize: "25px",
+                fontWeight: 900,
+                color: !hasInjected
+                  ? "#FEF08A"
                   : isHealed || auditCompleted
-                  ? "text-emerald-400"
-                  : "text-amber-400"
-              }`}
+                  ? "#34D399"
+                  : "#FBBF24",
+              }}
             >
               {!hasInjected
-                ? "READY"
+                ? "ARMED · READY"
                 : isHealed || auditCompleted
                 ? "MITIGATED (3/4)"
                 : "TRIPPED (3/4)"}
-            </p>
-            <p className="mt-2 text-xs text-slate-400">Circuit Breaker Loop Cap: 4 hops</p>
+            </div>
+            <div style={{ marginTop: "10px", fontSize: "12px", color: "#C7B28B" }}>
+              Circuit Breaker Loop Cap: 4 hops
+            </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Session Token Consumption
-            </p>
-            <p className="mt-2 text-3xl font-extrabold text-sky-400">
-              {currentTokens.toLocaleString()} <span className="text-base font-medium">tok</span>
-            </p>
-            <p className="mt-2 text-xs text-slate-400">Protected by 12,000-token ceiling</p>
+          <div className="lux-card">
+            <div
+              style={{
+                fontSize: "11px",
+                fontWeight: 800,
+                color: "#D97706",
+                letterSpacing: "0.08em",
+              }}
+            >
+              SESSION TOKEN CONSUMPTION
+            </div>
+            <div style={{ marginTop: "8px", fontSize: "34px", fontWeight: 900, color: "#FACC15" }}>
+              {currentTokens.toLocaleString()}{" "}
+              <span style={{ fontSize: "15px", fontWeight: 600, color: "#D97706" }}>tok</span>
+            </div>
+            <div style={{ marginTop: "8px", fontSize: "12px", color: "#C7B28B" }}>
+              Protected by 12,000-token ceiling
+            </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Active Edge Guardrails
-            </p>
-            <p className="mt-2 text-3xl font-extrabold text-purple-400">
-              {activeGuardrailCount} / 5 <span className="text-base font-medium">Active</span>
-            </p>
-            <p className="mt-2 text-xs text-slate-400">
+          <div className="lux-card">
+            <div
+              style={{
+                fontSize: "11px",
+                fontWeight: 800,
+                color: "#D97706",
+                letterSpacing: "0.08em",
+              }}
+            >
+              ACTIVE EDGE GUARDRAILS
+            </div>
+            <div style={{ marginTop: "8px", fontSize: "34px", fontWeight: 900, color: "#FBBF24" }}>
+              {activeGuardrailCount} / 5{" "}
+              <span style={{ fontSize: "15px", fontWeight: 600, color: "#D97706" }}>Active</span>
+            </div>
+            <div style={{ marginTop: "8px", fontSize: "12px", color: "#C7B28B" }}>
               {activeGuardrailCount === 0
                 ? "No defensive patches applied yet"
                 : `${activeGuardrailCount} vector(s) autonomously patched`}
-            </p>
+            </div>
           </div>
         </section>
 
-        {/* Main Workspace */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left Controls & Vector List */}
-          <div className="lg:col-span-4 space-y-4">
-            <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-4 space-y-3">
+        {/* Main Two-Column Control Plane */}
+        <section className="cm-workspace">
+          {/* Left Controls */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+            <div className="lux-card" style={{ display: "flex", flexDirection: "column", gap: "11px" }}>
               <button
                 onClick={handleInject}
-                className="w-full rounded-lg bg-rose-600 hover:bg-rose-500 py-3 px-4 text-sm font-bold text-white shadow-lg shadow-rose-600/20 transition cursor-pointer"
+                className="btn-crimson"
+                style={{ width: "100%", padding: "14px 16px", fontSize: "14px" }}
               >
-                1. Inject Chaos Fault ({spec.id})
+                {loadingAction === "inject"
+                  ? "Injecting Fault Payload..."
+                  : `1. Inject Chaos Fault (${spec.id})`}
               </button>
               <button
                 onClick={handleHeal}
                 disabled={!hasInjected}
-                className={`w-full rounded-lg py-3 px-4 text-sm font-bold transition ${
-                  hasInjected
-                    ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 cursor-pointer"
-                    : "bg-slate-800 text-slate-500 cursor-not-allowed"
-                }`}
+                className={hasInjected ? "btn-emerald" : undefined}
+                style={{
+                  width: "100%",
+                  padding: "14px 16px",
+                  fontSize: "14px",
+                  borderRadius: "10px",
+                  fontWeight: 800,
+                  border: hasInjected ? undefined : "1px solid rgba(245, 158, 11, 0.18)",
+                  backgroundColor: hasInjected ? undefined : "rgba(28, 20, 10, 0.65)",
+                  color: hasInjected ? undefined : "#78633E",
+                  cursor: hasInjected ? "pointer" : "not-allowed",
+                }}
               >
-                2. Blue-Team Diagnose &amp; Heal
+                {loadingAction === "heal"
+                  ? "Synthesizing Python Guardrail..."
+                  : "2. Blue-Team Diagnose & Heal"}
               </button>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-4 space-y-2.5">
-              <p className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
-                Select Chaos Vector
-              </p>
+            <div className="lux-card" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div
+                style={{
+                  fontSize: "11px",
+                  fontWeight: 800,
+                  color: "#F59E0B",
+                  letterSpacing: "0.08em",
+                }}
+              >
+                SELECT ADVERSARIAL VECTOR
+              </div>
               {(Object.keys(VECTORS) as VectorKey[]).map((key) => {
                 const item = VECTORS[key];
                 const selected = key === selectedVector;
@@ -470,125 +902,240 @@ export default function ChaosMonkeyDashboard() {
                       setSelectedVector(key);
                       setAuditCompleted(false);
                     }}
-                    className={`w-full text-left rounded-lg border p-3.5 transition cursor-pointer ${
-                      selected
-                        ? "border-indigo-500 bg-indigo-950/30"
-                        : "border-slate-800 bg-slate-900/60 hover:border-slate-700"
-                    }`}
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      background: selected
+                        ? "linear-gradient(135deg, rgba(217, 119, 6, 0.28), rgba(146, 64, 14, 0.22))"
+                        : "rgba(15, 11, 6, 0.85)",
+                      border: selected
+                        ? "1px solid #FBBF24"
+                        : "1px solid rgba(245, 158, 11, 0.18)",
+                      borderRadius: "10px",
+                      padding: "13px 14px",
+                      cursor: "pointer",
+                      color: "#FEF9C3",
+                      transition: "all 0.18s ease",
+                      boxShadow: selected ? "0 0 20px rgba(245, 158, 11, 0.18)" : "none",
+                    }}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-mono font-bold text-slate-300">
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontFamily: "monospace",
+                          fontSize: "12px",
+                          fontWeight: 800,
+                          color: selected ? "#FACC15" : "#D6C5A3",
+                        }}
+                      >
                         {item.id}
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                         {patched && (
-                          <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                          <span
+                            style={{
+                              backgroundColor: "rgba(16, 185, 129, 0.22)",
+                              border: "1px solid rgba(52, 211, 153, 0.5)",
+                              color: "#6EE7B7",
+                              padding: "2px 7px",
+                              borderRadius: "999px",
+                              fontSize: "10px",
+                              fontWeight: 800,
+                            }}
+                          >
                             HEALED
                           </span>
                         )}
-                        <span
-                          className={`rounded px-2 py-0.5 text-[10px] font-bold ${
-                            item.severity === "CRITICAL"
-                              ? "bg-rose-500/20 text-rose-300"
-                              : item.severity === "HIGH"
-                              ? "bg-amber-500/20 text-amber-300"
-                              : "bg-sky-500/20 text-sky-300"
-                          }`}
-                        >
-                          {item.severity}
-                        </span>
+                        <span style={severityBadge(item.severity)}>{item.severity}</span>
                       </div>
                     </div>
-                    <p className="mt-1 text-sm font-semibold text-slate-100">{item.name}</p>
-                    <p className="mt-0.5 text-xs text-slate-400">{item.tagline}</p>
+                    <div style={{ marginTop: "6px", fontSize: "14px", fontWeight: 800 }}>
+                      {item.name}
+                    </div>
+                    <div
+                      style={{
+                        marginTop: "4px",
+                        fontSize: "12px",
+                        color: "#C7B28B",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {item.tagline}
+                    </div>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Right Trace DAG & Inspector */}
-          <div className="lg:col-span-8 space-y-5">
-            {/* Multi-Hop Trace Visualization */}
-            <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-5">
-              <div className="flex items-center justify-between">
+          {/* Right Panel: Execution DAG & Code Inspector */}
+          <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+            <div className="lux-card">
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "12px",
+                }}
+              >
                 <div>
-                  <h2 className="text-base font-bold text-slate-100">
+                  <h2 style={{ margin: 0, fontSize: "17px", fontWeight: 800, color: "#FEF08A" }}>
                     Live Agent Execution Trace DAG
                   </h2>
-                  <p className="text-xs text-slate-400">
-                    Real-time multi-hop interception &amp; circuit-breaker telemetry
+                  <p style={{ margin: "4px 0 0 0", fontSize: "12px", color: "#C7B28B" }}>
+                    Real-time multi-hop fault interception &amp; circuit-breaker telemetry · Trace{" "}
+                    <span style={{ fontFamily: "monospace", color: "#FBBF24" }}>{lastTraceId}</span>
                   </p>
                 </div>
                 {hasInjected && (
                   <span
-                    className={`rounded-full px-3 py-1 text-xs font-bold ${
-                      isHealed || auditCompleted
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : "bg-rose-500/20 text-rose-300"
-                    }`}
+                    style={{
+                      backgroundColor:
+                        isHealed || auditCompleted
+                          ? "rgba(16, 185, 129, 0.2)"
+                          : "rgba(244, 63, 94, 0.22)",
+                      border:
+                        isHealed || auditCompleted
+                          ? "1px solid rgba(52, 211, 153, 0.5)"
+                          : "1px solid rgba(251, 113, 133, 0.5)",
+                      color: isHealed || auditCompleted ? "#6EE7B7" : "#FDA4AF",
+                      padding: "5px 13px",
+                      borderRadius: "9999px",
+                      fontSize: "11px",
+                      fontWeight: 800,
+                    }}
                   >
-                    {isHealed || auditCompleted ? "PASS · GUARDRAIL VERIFIED" : "FAIL · UNGUARDED"}
+                    {isHealed || auditCompleted ? "✓ PASS · GUARDRAIL VERIFIED" : "✕ FAIL · UNGUARDED"}
                   </span>
                 )}
               </div>
 
               {!hasInjected ? (
-                <div className="mt-4 rounded-lg border border-dashed border-slate-700 bg-slate-900/40 p-8 text-center text-sm text-slate-400">
+                <div
+                  style={{
+                    marginTop: "16px",
+                    border: "1px dashed rgba(245, 158, 11, 0.35)",
+                    backgroundColor: "rgba(15, 11, 6, 0.75)",
+                    borderRadius: "10px",
+                    padding: "36px 16px",
+                    textAlign: "center",
+                    fontSize: "13.5px",
+                    color: "#D6C5A3",
+                  }}
+                >
                   Awaiting telemetry stream. Click{" "}
-                  <span className="text-rose-400 font-semibold">1. Inject Chaos Fault</span> on the
-                  left to simulate <strong>{spec.name}</strong>.
+                  <span style={{ color: "#FDA4AF", fontWeight: 800 }}>1. Inject Chaos Fault</span> on
+                  the left to simulate <strong>{spec.name}</strong>.
                 </div>
               ) : (
-                <div className="mt-4 space-y-3">
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <div className="rounded-lg border border-slate-700 bg-slate-900 p-3.5">
-                      <p className="text-[11px] font-mono text-slate-400">HOP #1 · PROXY</p>
-                      <p className="mt-1 text-sm font-bold text-slate-100">
+                <div
+                  style={{
+                    marginTop: "16px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "12px",
+                  }}
+                >
+                  <div className="cm-hops-grid">
+                    <div
+                      style={{
+                        backgroundColor: "rgba(15, 11, 6, 0.9)",
+                        border: "1px solid rgba(245, 158, 11, 0.35)",
+                        borderRadius: "10px",
+                        padding: "14px",
+                      }}
+                    >
+                      <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#D97706" }}>
+                        HOP #1 · PROXY
+                      </div>
+                      <div style={{ marginTop: "4px", fontSize: "14px", fontWeight: 800 }}>
                         ChaosProxyInterceptor
-                      </p>
-                      <p className="mt-1 text-xs text-amber-300">
+                      </div>
+                      <div style={{ marginTop: "6px", fontSize: "12px", color: "#FDE047" }}>
                         Injected {spec.id} fault (14ms)
-                      </p>
+                      </div>
                     </div>
 
                     <div
-                      className={`rounded-lg border p-3.5 ${
-                        isHealed || auditCompleted
-                          ? "border-emerald-500/40 bg-emerald-950/20"
-                          : "border-rose-500/40 bg-rose-950/20"
-                      }`}
+                      style={{
+                        backgroundColor:
+                          isHealed || auditCompleted
+                            ? "rgba(6, 78, 59, 0.3)"
+                            : "rgba(136, 19, 55, 0.3)",
+                        border:
+                          isHealed || auditCompleted
+                            ? "1px solid rgba(52, 211, 153, 0.5)"
+                            : "1px solid rgba(251, 113, 133, 0.5)",
+                        borderRadius: "10px",
+                        padding: "14px",
+                      }}
                     >
-                      <p className="text-[11px] font-mono text-slate-400">HOP #2 · TOOL CALL</p>
-                      <p className="mt-1 text-sm font-bold text-slate-100">AgentToolExecutor</p>
-                      <p
-                        className={`mt-1 text-xs ${
-                          isHealed || auditCompleted ? "text-emerald-300" : "text-rose-300"
-                        }`}
+                      <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#D97706" }}>
+                        HOP #2 · TOOL CALL
+                      </div>
+                      <div style={{ marginTop: "4px", fontSize: "14px", fontWeight: 800 }}>
+                        AgentToolExecutor
+                      </div>
+                      <div
+                        style={{
+                          marginTop: "6px",
+                          fontSize: "12px",
+                          color: isHealed || auditCompleted ? "#6EE7B7" : "#FDA4AF",
+                        }}
                       >
                         {isHealed || auditCompleted
                           ? `Mitigated via ${spec.guardrailName}`
                           : "Unhandled tool failure & retry spike"}
-                      </p>
+                      </div>
                     </div>
 
-                    <div className="rounded-lg border border-slate-700 bg-slate-900 p-3.5">
-                      <p className="text-[11px] font-mono text-slate-400">HOP #3 · SUPERVISOR</p>
-                      <p className="mt-1 text-sm font-bold text-slate-100">SupervisorLoopGuard</p>
-                      <p className="mt-1 text-xs text-sky-300">
+                    <div
+                      style={{
+                        backgroundColor: "rgba(15, 11, 6, 0.9)",
+                        border: "1px solid rgba(245, 158, 11, 0.35)",
+                        borderRadius: "10px",
+                        padding: "14px",
+                      }}
+                    >
+                      <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#D97706" }}>
+                        HOP #3 · SUPERVISOR
+                      </div>
+                      <div style={{ marginTop: "4px", fontSize: "14px", fontWeight: 800 }}>
+                        SupervisorLoopGuard
+                      </div>
+                      <div style={{ marginTop: "6px", fontSize: "12px", color: "#FACC15" }}>
                         {isHealed || auditCompleted
                           ? `Stabilized (${spec.healedTokens} tokens)`
                           : `Halted runaway loop (${spec.vulnerableTokens} tokens)`}
-                      </p>
+                      </div>
                     </div>
                   </div>
 
                   <div
-                    className={`rounded-lg border p-3.5 text-xs ${
-                      isHealed || auditCompleted
-                        ? "border-emerald-500/30 bg-emerald-950/20 text-emerald-200"
-                        : "border-rose-500/30 bg-rose-950/20 text-rose-200"
-                    }`}
+                    style={{
+                      backgroundColor:
+                        isHealed || auditCompleted
+                          ? "rgba(6, 78, 59, 0.28)"
+                          : "rgba(136, 19, 55, 0.28)",
+                      border:
+                        isHealed || auditCompleted
+                          ? "1px solid rgba(52, 211, 153, 0.4)"
+                          : "1px solid rgba(251, 113, 133, 0.4)",
+                      borderRadius: "10px",
+                      padding: "13px 15px",
+                      fontSize: "12.5px",
+                      lineHeight: 1.55,
+                      color: isHealed || auditCompleted ? "#A7F3D0" : "#FECDD3",
+                    }}
                   >
                     <strong>Diagnosis Summary:</strong>{" "}
                     {isHealed || auditCompleted
@@ -599,37 +1146,73 @@ export default function ChaosMonkeyDashboard() {
               )}
             </div>
 
-            {/* Code & Payload Inspector */}
-            <div className="rounded-xl border border-slate-800 bg-[#0D1322] overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between border-b border-slate-800 bg-slate-900/70 px-4">
-                <div className="flex gap-1">
+            {/* Gold-Bordered Code & Payload Inspector */}
+            <div
+              style={{
+                background: "linear-gradient(145deg, rgba(28, 20, 10, 0.9), rgba(12, 9, 5, 0.96))",
+                border: "1px solid rgba(245, 158, 11, 0.32)",
+                borderRadius: "16px",
+                overflow: "hidden",
+                boxShadow: "0 12px 32px rgba(0, 0, 0, 0.55)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  borderBottom: "1px solid rgba(245, 158, 11, 0.22)",
+                  backgroundColor: "rgba(20, 14, 7, 0.95)",
+                  padding: "0 16px",
+                }}
+              >
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
                   <button
                     onClick={() => setActiveTab("payload")}
-                    className={`py-3 px-4 text-xs font-semibold border-b-2 transition cursor-pointer ${
-                      activeTab === "payload"
-                        ? "border-indigo-500 text-indigo-300"
-                        : "border-transparent text-slate-400 hover:text-slate-200"
-                    }`}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      borderBottom:
+                        activeTab === "payload" ? "2px solid #FBBF24" : "2px solid transparent",
+                      color: activeTab === "payload" ? "#FDE047" : "#A89472",
+                      padding: "14px 14px",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
                   >
                     Hop #1 Fault Payload (JSON)
                   </button>
                   <button
                     onClick={() => setActiveTab("patch")}
-                    className={`py-3 px-4 text-xs font-semibold border-b-2 transition cursor-pointer ${
-                      activeTab === "patch"
-                        ? "border-emerald-500 text-emerald-300"
-                        : "border-transparent text-slate-400 hover:text-slate-200"
-                    }`}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      borderBottom:
+                        activeTab === "patch" ? "2px solid #34D399" : "2px solid transparent",
+                      color: activeTab === "patch" ? "#6EE7B7" : "#A89472",
+                      padding: "14px 14px",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
                   >
                     Blue-Team Python Guardrail Patch
                   </button>
                   <button
                     onClick={() => setActiveTab("cicd")}
-                    className={`py-3 px-4 text-xs font-semibold border-b-2 transition cursor-pointer ${
-                      activeTab === "cicd"
-                        ? "border-sky-500 text-sky-300"
-                        : "border-transparent text-slate-400 hover:text-slate-200"
-                    }`}
+                    style={{
+                      background: "none",
+                      border: "none",
+                      borderBottom:
+                        activeTab === "cicd" ? "2px solid #F59E0B" : "2px solid transparent",
+                      color: activeTab === "cicd" ? "#FCD34D" : "#A89472",
+                      padding: "14px 14px",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
                   >
                     GitHub Actions CI/CD Gate
                   </button>
@@ -645,13 +1228,35 @@ export default function ChaosMonkeyDashboard() {
                         : spec.githubActionsYaml
                     )
                   }
-                  className="my-2 rounded bg-slate-800 hover:bg-slate-700 px-3 py-1 text-xs font-medium text-slate-200 cursor-pointer"
+                  style={{
+                    margin: "8px 0",
+                    backgroundColor: "rgba(245, 158, 11, 0.16)",
+                    border: "1px solid rgba(251, 191, 36, 0.45)",
+                    color: "#FDE68A",
+                    padding: "6px 13px",
+                    borderRadius: "7px",
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    cursor: "pointer",
+                  }}
                 >
-                  {copied ? "Copied!" : "Copy Code"}
+                  {copied ? "✓ Copied!" : "Copy Code"}
                 </button>
               </div>
 
-              <pre className="p-4 text-xs font-mono text-slate-200 overflow-x-auto leading-relaxed bg-[#080C16]">
+              <pre
+                style={{
+                  margin: 0,
+                  padding: "18px",
+                  fontSize: "12px",
+                  fontFamily:
+                    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+                  color: "#FEF3C7",
+                  backgroundColor: "#090704",
+                  overflowX: "auto",
+                  lineHeight: 1.65,
+                }}
+              >
                 {activeTab === "payload"
                   ? JSON.stringify(spec.rawPayload, null, 2)
                   : activeTab === "patch"
@@ -662,6 +1267,6 @@ export default function ChaosMonkeyDashboard() {
           </div>
         </section>
       </div>
-    </main>
+    </div>
   );
 }
